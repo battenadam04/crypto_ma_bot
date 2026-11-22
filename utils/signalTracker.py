@@ -15,12 +15,64 @@ from utils.utils import log_event
 _daily_signals: list[dict] = []
 _open_signals: list[dict] = []
 _open_lock = threading.Lock()
+_daily_lock = threading.Lock()
 _OPEN_SIGNALS_FILE = os.path.join(os.path.dirname(__file__), "..", "open_signals.json")
+_DAILY_SIGNALS_FILE = os.path.join(os.path.dirname(__file__), "..", "daily_signals.json")
+_DAILY_RESULTS_FILE = os.path.join(os.path.dirname(__file__), "..", "daily_results.jsonl")
 _open_loaded = False
+_daily_loaded = False
 
 # Path-dependent EOD resolution uses this TF so TP/SL touches aren't missed.
 _RESOLVE_TIMEFRAME = "5m"
 _RESOLVE_OHLCV_LIMIT = 500
+
+
+def _utc_today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _persist_daily_results(record: dict) -> None:
+    """Append one EOD summary row so multi-week consistency is measurable off-box."""
+    try:
+        with open(_DAILY_RESULTS_FILE, "a") as f:
+            f.write(json.dumps(record, default=str) + "\n")
+    except Exception as e:
+        log_event(f"Daily results persist failed: {e}")
+
+
+def _load_daily_signals() -> None:
+    """Restore today's in-progress signals after restart (day-cap + EOD continuity)."""
+    global _daily_loaded, _daily_signals
+    if _daily_loaded:
+        return
+    with _daily_lock:
+        if _daily_loaded:
+            return
+        try:
+            if os.path.isfile(_DAILY_SIGNALS_FILE):
+                with open(_DAILY_SIGNALS_FILE, "r") as f:
+                    data = json.load(f) or {}
+                if isinstance(data, dict) and data.get("date") == _utc_today():
+                    rows = data.get("signals") or []
+                    if isinstance(rows, list):
+                        _daily_signals = [s for s in rows if isinstance(s, dict)]
+                else:
+                    _daily_signals = []
+        except Exception as e:
+            log_event(f"Daily signals load failed: {e}")
+            _daily_signals = []
+        _daily_loaded = True
+
+
+def _persist_daily_signals() -> None:
+    tmp = _DAILY_SIGNALS_FILE + ".tmp"
+    try:
+        payload = {"date": _utc_today(), "signals": _daily_signals}
+        with open(tmp, "w") as f:
+            json.dump(payload, f)
+        os.replace(tmp, _DAILY_SIGNALS_FILE)
+    except Exception as e:
+        log_event(f"Daily signals save failed: {e}")
 
 
 def record_signal(
@@ -38,6 +90,7 @@ def record_signal(
     bar_open is the signal candle's open time. Outcome walks start at that
     candle's close so the first minutes after entry are not skipped.
     """
+    _load_daily_signals()
     sig = {
         "id": uuid.uuid4().hex[:12],
         "symbol": symbol,
@@ -50,7 +103,9 @@ def record_signal(
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "bar_open": bar_open,
     }
-    _daily_signals.append(sig)
+    with _daily_lock:
+        _daily_signals.append(sig)
+        _persist_daily_signals()
     log_event(f"Signal recorded: {direction} {symbol} @ {entry_price}")
     try:
         from utils.channelHeartbeat import note_signal_sent
@@ -246,17 +301,22 @@ def _resolve_signal(signal, exchange):
     return _resolve_from_last_price(signal, exchange, entry, tp, sl, is_long)
 
 
-def build_eod_summary(exchange):
+def build_eod_summary(exchange, persist: bool = True):
     """Build an HTML summary of today's signals and their outcomes."""
+    _load_daily_signals()
     if not _daily_signals:
         return None
 
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     wins = losses = opens = expired = unresolved = 0
-    lines = [f"<b>📋 Daily Signal Report</b> ({datetime.now(timezone.utc).strftime('%Y-%m-%d')})"]
+    sum_pnl = 0.0
+    rows = []
+    lines = [f"<b>📋 Daily Signal Report</b> ({day})"]
     lines.append(f"Signals today: {len(_daily_signals)}\n")
 
     for sig in _daily_signals:
         result, pnl_pct = _resolve_signal(sig, exchange)
+        pnl_pct = float(pnl_pct or 0.0)
         arrow = {
             "win": "🟢",
             "loss": "🔴",
@@ -271,10 +331,22 @@ def build_eod_summary(exchange):
             f"    Entry: {sig['entry']} | Result: {result.upper()} ({pnl_pct:+.2f}%)"
         )
 
+        rows.append(
+            {
+                "symbol": sig.get("symbol"),
+                "direction": sig.get("direction"),
+                "strategy_type": sig.get("strategy_type"),
+                "result": result,
+                "pnl_pct": round(pnl_pct, 4),
+            }
+        )
+
         if result == "win":
             wins += 1
+            sum_pnl += pnl_pct
         elif result == "loss":
             losses += 1
+            sum_pnl += pnl_pct
         elif result == "open":
             opens += 1
         elif result == "expired":
@@ -295,6 +367,24 @@ def build_eod_summary(exchange):
         "<i>Open = TP/SL not touched yet. Expired = no touch within the 12h setup window. "
         "Resolved from candle highs/lows, not last price.</i>"
     )
+
+    if persist:
+        _persist_daily_results(
+            {
+                "date": day,
+                "signals": len(_daily_signals),
+                "wins": wins,
+                "losses": losses,
+                "opens": opens,
+                "expired": expired,
+                "unresolved": unresolved,
+                "win_rate": round(win_rate, 2),
+                "sum_pnl_pct": round(sum_pnl, 4),
+                "positive_day": sum_pnl > 0 if total_resolved > 0 else None,
+                "rows": rows,
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
 
     return "\n".join(lines)
 
@@ -321,8 +411,27 @@ def send_eod_report():
     from utils.exchangeUtils import get_exchange
     from utils.telegramUtils import send_telegram
 
+    _load_daily_signals()
     try:
         if not _daily_signals:
+            day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            _persist_daily_results(
+                {
+                    "date": day,
+                    "signals": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "opens": 0,
+                    "expired": 0,
+                    "unresolved": 0,
+                    "win_rate": 0.0,
+                    "sum_pnl_pct": 0.0,
+                    "positive_day": None,
+                    "rows": [],
+                    "quiet": True,
+                    "recorded_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
             send_telegram(
                 build_quiet_day_eod_message(),
                 parse_mode="HTML",
@@ -331,7 +440,7 @@ def send_eod_report():
             log_event("EOD quiet-day report sent to Telegram.")
             return
 
-        summary = build_eod_summary(get_exchange())
+        summary = build_eod_summary(get_exchange(), persist=True)
         if summary:
             # Don't let rate limiting suppress the daily report.
             send_telegram(summary, parse_mode="HTML", bypass_rate_limit=True)
@@ -344,12 +453,18 @@ def send_eod_report():
 
 def reset_daily_signals():
     """Clear the day's signals (called after EOD report)."""
-    _daily_signals.clear()
+    global _daily_loaded
+    with _daily_lock:
+        _daily_signals.clear()
+        _daily_loaded = True
+        _persist_daily_signals()
 
 
 def get_daily_signals():
     """Return a copy of today's signals (for testing or Telegram commands)."""
-    return list(_daily_signals)
+    _load_daily_signals()
+    with _daily_lock:
+        return list(_daily_signals)
 
 
 def format_and_maybe_send_outcome(signal: dict, result: str, pnl_pct: float, send_fn) -> bool:

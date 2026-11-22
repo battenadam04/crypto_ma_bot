@@ -170,8 +170,40 @@ class TestBuildEodSummary:
         record_signal('BTC/USDT', 'long', 'trend', 100.0, 105.0, 95.0)
         exchange = MagicMock()
         exchange.fetch_ticker.return_value = {'last': 110.0}
-        summary = build_eod_summary(exchange)
+        summary = build_eod_summary(exchange, persist=False)
         assert summary is not None
         assert 'BTC/USDT' in summary
         assert 'WIN' in summary
         assert 'Win rate' in summary
+
+    def test_persists_daily_results(self, tmp_path, monkeypatch):
+        import utils.signalTracker as st
+
+        out = tmp_path / "daily_results.jsonl"
+        monkeypatch.setattr(st, "_DAILY_RESULTS_FILE", str(out))
+        record_signal('BTC/USDT', 'long', 'trend', 100.0, 105.0, 95.0)
+        exchange = MagicMock()
+        exchange.fetch_ticker.return_value = {'last': 110.0}
+        summary = build_eod_summary(exchange, persist=True)
+        assert summary is not None
+        assert out.is_file()
+        row = __import__('json').loads(out.read_text().strip().splitlines()[-1])
+        assert row['signals'] == 1
+        assert row['wins'] == 1
+        assert row['positive_day'] is True
+
+    def test_daily_signals_survive_reload(self, tmp_path, monkeypatch):
+        import utils.signalTracker as st
+
+        path = tmp_path / "daily_signals.json"
+        monkeypatch.setattr(st, "_DAILY_SIGNALS_FILE", str(path))
+        st._daily_loaded = False
+        st._daily_signals.clear()
+        record_signal('ETH/USDT', 'short', 'trend', 2000.0, 1900.0, 2100.0)
+        assert path.is_file()
+        # Simulate process restart
+        st._daily_loaded = False
+        st._daily_signals.clear()
+        restored = get_daily_signals()
+        assert len(restored) == 1
+        assert restored[0]['symbol'] == 'ETH/USDT'

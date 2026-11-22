@@ -191,7 +191,9 @@ SIGNAL_COOLDOWN_SEC = 1800
 # Don't re-post a pair while its previous signal is still open (TP/SL/expiry pending).
 # Backtest mirrors this by skipping bars until the prior trade's exit bar.
 ONE_OPEN_SIGNAL_PER_PAIR = True
-MAX_SIGNALS_PER_CYCLE = 5
+MAX_SIGNALS_PER_CYCLE = 3
+# Hard cap across the UTC day (0 = off). Cuts clustered loss days in bad regimes.
+MAX_SIGNALS_PER_DAY = 8
 # Off: proximity LIM alerts flooded the Pro channel and dominated SL outcomes.
 ENABLE_LIMIT_IDEA_FALLBACK = False
 
@@ -206,8 +208,8 @@ RANGE_TOUCH_BUFFER = 0.015
 RANGE_SL_BUFFER_PCT = 0.003       # min % beyond S/R level
 RANGE_SL_ATR_MULT = 0.5         # also allow at least this × ATR beyond S/R
 RANGE_TP_TARGET = "mid"    # "opposite" = other range edge | "mid" = range midpoint
-# Continuations: 0.3% tag (pre-combo_v1 volume). 0.5% was too sparse for the live feed.
-CONTINUATION_PULLBACK_PCT = 0.003
+# Continuations: deeper pullback cuts late-chase entries (consistency pack).
+CONTINUATION_PULLBACK_PCT = 0.005
 # Counter-HTF scalp lane (tighter ATR TP via strategy_settings["scalp"]).
 # Off: on the Sep 28 42-day screen this lane was most of the alerts and lost
 # money on every pair checked, while with-HTF trend trades were net positive.
@@ -245,8 +247,10 @@ BACKTEST_MIN_RR_RATIO = 1.5
 # break-even win rate is ~33%. A 40% floor dropped ENA (PF 1.62, 72 trades)
 # and ADA (PF 1.40). Profit factor is the gate that matches that payoff.
 BACKTEST_WIN_RATE_THRESHOLD = 35.0
-MIN_SETUP_RR = 0.0  # disabled — do not reject MA entries on indicative RR
-BACKTEST_ENFORCE_RR = False
+# Live gate: reject weak R:R setups before they hit Telegram (consistency pack).
+MIN_SETUP_RR = 1.3
+# Weekly screen also drops pairs whose average R:R is below BACKTEST_MIN_RR_RATIO.
+BACKTEST_ENFORCE_RR = True
 BACKTEST_APPLY_FEES = True
 # 3 trades let a 50% coin-flip (e.g. 3/6) onto the live list. Require a real sample.
 BACKTEST_MIN_TRADES = 30

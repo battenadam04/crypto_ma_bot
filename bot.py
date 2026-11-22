@@ -5,6 +5,7 @@ import threading
 import pandas as pd
 import pandas_ta as ta  # noqa: F401 — registers `DataFrame.ta` for RSI/ADX in process_pair
 import time
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 import schedule
 
@@ -13,6 +14,7 @@ from config import (
     LIMIT_ENTRY_OFFSET_PCT,
     SIGNAL_COOLDOWN_SEC,
     MAX_SIGNALS_PER_CYCLE,
+    MAX_SIGNALS_PER_DAY,
     SR_LOOKBACK_BARS,
 )
 from utils.telegramUtils import poll_telegram, send_telegram
@@ -31,6 +33,7 @@ from utils.utils import log_event
 from utils.exchangeUtils import get_exchange, build_indicative_levels, ohlcv_page_limit
 from utils.channelHeartbeat import note_scan_cycle
 from utils.signalTracker import (
+    get_daily_signals,
     has_open_signal,
     monitor_signal_outcomes,
     record_signal,
@@ -42,7 +45,7 @@ BACKTEST_STATE_FILE = "last_backtest.json"  # relative to project root (bot dir)
 
 _last_night_quiet_log_ts = 0.0
 _last_macro_pause_log_ts = 0.0
-# (symbol, direction) -> unix timestamp of last alert — prevents spam on sticky setups
+# symbol -> unix timestamp of last alert — per-symbol cooldown (blocks flip-flop spam)
 _recent_signals = {}
 
 # Fallback watchlist excludes mega-caps (same rationale as BACKTEST_EXCLUDE_BASES).
@@ -168,6 +171,61 @@ def _schedule_auto_backtest_job():
     log_event(f"🗓️ Auto-backtest scheduled: every {day} at {at} {tz}")
 
 
+def _last_backtest_age_hours():
+    """Hours since last_backtest.json run_at, or None if missing/unreadable."""
+    state_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), BACKTEST_STATE_FILE)
+    if not os.path.isfile(state_path):
+        return None
+    try:
+        with open(state_path, "r") as f:
+            data = json.load(f)
+        raw = data.get("run_at") or data.get("portfolio_run_at")
+        if not raw:
+            return None
+        ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - ts.astimezone(timezone.utc)).total_seconds() / 3600.0
+    except Exception:
+        return None
+
+
+def _maybe_catchup_stale_backtest():
+    """
+    Kick a catch-up screen when the watchlist is missing, too old, or screened
+    under different live knobs (fingerprint mismatch). Age-only checks miss the
+    case where Sunday just ran but config changed on deploy.
+    """
+    if not config.AUTO_BACKTEST_ENABLED:
+        return
+    interval = float(getattr(config, "BACKTEST_INTERVAL_HOURS", 168) or 168)
+    # 15% grace so a just-finished Sunday run is not re-fired on restart.
+    max_age = interval * 1.15
+    age = _last_backtest_age_hours()
+    if age is None:
+        log_event("🗓️ No last_backtest.json (or no run_at) — kicking catch-up backtest")
+        _kick_auto_backtest()
+        return
+    log_event(f"📊 last_backtest age: {age:.1f}h (catch-up if > {max_age:.0f}h)")
+    if age > max_age:
+        log_event(f"🗓️ last_backtest stale ({age:.1f}h) — kicking catch-up backtest")
+        _kick_auto_backtest()
+        return
+
+    # Fresh file but knobs drifted (e.g. consistency-pack deploy after Sunday screen).
+    state_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), BACKTEST_STATE_FILE)
+    try:
+        with open(state_path, "r") as f:
+            data = json.load(f)
+        if not signal_config_matches(data.get("signal_config")):
+            log_event(
+                "🗓️ last_backtest signal knobs differ from live — kicking catch-up backtest"
+            )
+            _kick_auto_backtest()
+    except Exception as e:
+        log_event(f"Fingerprint catch-up check failed: {e}")
+
+
 def fetch_data(symbol, timeframe=None, limit=500):
     """Fetch the newest OHLCV page; drop the forming candle so live matches closed bars.
 
@@ -191,15 +249,16 @@ def fetch_data(symbol, timeframe=None, limit=500):
         return None
 
 
-def _signal_on_cooldown(symbol, direction) -> bool:
-    last = _recent_signals.get((symbol, direction))
+def _signal_on_cooldown(symbol, direction=None) -> bool:
+    """True if this symbol alerted within SIGNAL_COOLDOWN_SEC (direction ignored)."""
+    last = _recent_signals.get(symbol)
     if last is None:
         return False
     return (time.time() - last) < SIGNAL_COOLDOWN_SEC
 
 
-def _mark_signal_sent(symbol, direction) -> None:
-    _recent_signals[(symbol, direction)] = time.time()
+def _mark_signal_sent(symbol, direction=None) -> None:
+    _recent_signals[symbol] = time.time()
     # Bound memory: drop oldest when large
     if len(_recent_signals) > 200:
         oldest_key = min(_recent_signals, key=_recent_signals.get)
@@ -541,9 +600,9 @@ def main():
 
     win_rates = get_backtest_win_rates()
 
-    # Drop repeats still within cooldown
+    # Drop repeats still within per-symbol cooldown
     before_cd = len(signals)
-    signals = [s for s in signals if not _signal_on_cooldown(s['symbol'], s['direction'])]
+    signals = [s for s in signals if not _signal_on_cooldown(s['symbol'])]
     skipped_cd = before_cd - len(signals)
     if skipped_cd:
         log_event(f"⏳ Skipped {skipped_cd} signal(s) still on cooldown ({SIGNAL_COOLDOWN_SEC}s).")
@@ -563,6 +622,25 @@ def main():
             f"holding back: {[d['symbol'] for d in dropped]}"
         )
         signals = signals[:MAX_SIGNALS_PER_CYCLE]
+
+    # Day-level budget (UTC day via get_daily_signals / EOD reset)
+    day_cap = int(MAX_SIGNALS_PER_DAY or 0)
+    if day_cap > 0 and signals:
+        already_today = len(get_daily_signals())
+        remaining = max(0, day_cap - already_today)
+        if remaining <= 0:
+            log_event(
+                f"🛑 Daily signal cap reached ({already_today}/{day_cap}) — holding back "
+                f"{[s['symbol'] for s in signals]}"
+            )
+            signals = []
+        elif len(signals) > remaining:
+            dropped = signals[remaining:]
+            log_event(
+                f"📉 Daily cap: sending {remaining}/{day_cap} remaining; "
+                f"holding back: {[d['symbol'] for d in dropped]}"
+            )
+            signals = signals[:remaining]
 
     if signals:
         log_event(
@@ -614,6 +692,10 @@ if __name__ == '__main__':
     if not _auto_backtest_scheduled:
         _schedule_auto_backtest_job()
         _auto_backtest_scheduled = True
+        try:
+            _maybe_catchup_stale_backtest()
+        except Exception as e:
+            log_event(f"Stale backtest catch-up check failed: {e}")
 
     while True:
         try:

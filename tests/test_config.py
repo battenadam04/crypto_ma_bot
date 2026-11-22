@@ -12,7 +12,18 @@ class TestConfigDefaults:
         import config
         assert config.SIGNAL_COOLDOWN_SEC > 0
         assert config.MAX_SIGNALS_PER_CYCLE >= 0
+        assert config.MAX_SIGNALS_PER_DAY >= 0
         assert isinstance(config.ENABLE_LIMIT_IDEA_FALLBACK, bool)
+
+    def test_consistency_pack_defaults(self):
+        import config
+        assert config.MIN_SETUP_RR >= 1.0
+        assert config.ENABLE_COUNTER_HTF_SCALP is False
+        assert config.CONTINUATION_PULLBACK_PCT >= 0.005
+        assert config.BACKTEST_ENFORCE_RR is True
+        assert config.BACKTEST_MIN_TRADES >= 10
+        assert config.MAX_SIGNALS_PER_CYCLE <= 3
+        assert config.MAX_SIGNALS_PER_DAY > 0
 
     def test_rsi_thresholds(self):
         import config

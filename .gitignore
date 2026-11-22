@@ -10,3 +10,5 @@ channel_activity.json
 open_signals.json
 runtime_config.json
 last_backtest_screen.json
+daily_results.jsonl
+daily_signals.json
