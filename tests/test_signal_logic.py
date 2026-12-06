@@ -161,6 +161,88 @@ class TestWatchlistGate:
         assert symbols_from_backtest_state(data) == ["DOGE/USDT:USDT"]
 
 
+def _row(wr, trades, pf, rr=1.8):
+    return {
+        "win_rate": wr,
+        "total_trades": trades,
+        "profit_factor": pf,
+        "rr_ratio": rr,
+    }
+
+
+class TestWatchlistFloor:
+    def test_strict_list_is_kept_when_it_already_has_five(self):
+        from utils.signalLogic import select_published_watchlist
+
+        results = {
+            f"P{i}/USDT": _row(40 + i, 40, 1.2 + i / 10) for i in range(6)
+        }
+        pairs, roles = select_published_watchlist(results, min_pairs=5)
+        assert len(pairs) == 6
+        assert set(roles.values()) == {"core"}
+
+    def test_fills_to_five_from_profitable_pairs_only(self):
+        from utils.signalLogic import select_published_watchlist, symbols_from_backtest_state
+
+        results = {
+            "CORE1/USDT": _row(42, 50, 1.4),
+            "CORE2/USDT": _row(40, 48, 1.3),
+            "CORE3/USDT": _row(38, 45, 1.2),
+            "FILL1/USDT": _row(36, 40, 1.08),
+            "FILL2/USDT": _row(34, 36, 1.02),
+            "LOSER/USDT": _row(45, 60, 0.9),
+            "THIN/USDT": _row(80, 4, 2.0),
+        }
+        pairs, roles = select_published_watchlist(results, min_pairs=5)
+        assert pairs[:3] == ["CORE1/USDT", "CORE2/USDT", "CORE3/USDT"]
+        assert pairs[3:] == ["FILL1/USDT", "FILL2/USDT"]
+        assert "LOSER/USDT" not in pairs
+        assert "THIN/USDT" not in pairs
+        assert roles["FILL1/USDT"] == "floor"
+        state = {"pairs": pairs, "pair_roles": roles, "results": results}
+        assert symbols_from_backtest_state(state) == pairs
+
+    def test_previous_profitable_name_can_fill_the_last_slot(self):
+        from utils.signalLogic import select_published_watchlist
+
+        results = {
+            "CORE/USDT": _row(42, 50, 1.4),
+            "OLD/USDT": _row(33, 40, 1.05),
+            "LOSER/USDT": _row(50, 40, 0.8),
+        }
+        pairs, roles = select_published_watchlist(
+            results,
+            previous_pairs=["OLD/USDT", "LOSER/USDT"],
+            min_pairs=2,
+        )
+        assert pairs == ["CORE/USDT", "OLD/USDT"]
+        assert roles["OLD/USDT"] == "floor"
+
+    def test_does_not_invent_a_fifth_loser(self):
+        from utils.signalLogic import select_published_watchlist
+
+        results = {
+            "CORE/USDT": _row(42, 50, 1.4),
+            "LOSER/USDT": _row(50, 80, 0.7),
+        }
+        pairs, _roles = select_published_watchlist(
+            results,
+            previous_pairs=["LOSER/USDT"],
+            min_pairs=5,
+        )
+        assert pairs == ["CORE/USDT"]
+
+    def test_low_rr_cannot_fill(self):
+        from utils.signalLogic import select_published_watchlist
+
+        results = {
+            "CORE/USDT": _row(42, 50, 1.4, rr=1.8),
+            "FLAT/USDT": _row(40, 40, 1.1, rr=1.1),
+        }
+        pairs, _roles = select_published_watchlist(results, min_pairs=2)
+        assert pairs == ["CORE/USDT"]
+
+
 class TestAdapterParity:
     def test_get_signal_at_bar_matches_evaluate(self, monkeypatch):
         import config

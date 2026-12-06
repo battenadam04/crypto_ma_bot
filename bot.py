@@ -119,17 +119,25 @@ def _run_auto_backtest():
         if good:
             portfolio_wr = run_portfolio_backtest(pairs_override=good, max_trades_per_bar=3)
 
+        min_pairs = int(getattr(config, "BACKTEST_MIN_PAIRS", 5) or 5)
+        published_n = len(good or [])
         log_event(
-            f"✅ Scheduled backtest done: {len(good or [])} qualifying pair(s)"
+            f"✅ Scheduled backtest done: {published_n} published pair(s) "
+            f"(minimum {min_pairs})"
             + (f", portfolio WR={portfolio_wr}%" if portfolio_wr is not None else "")
         )
         if config.AUTO_BACKTEST_NOTIFY:
             try:
                 lines = [
                     "✅ <b>Weekly backtest complete</b>",
-                    f"Qualifying pairs: <b>{len(good or [])}</b>",
+                    f"Published pairs: <b>{published_n}</b> (minimum {min_pairs})",
                     f"Watchlist: <code>{_fmt_symbols_short(good)}</code>",
                 ]
+                if published_n < min_pairs:
+                    lines.append(
+                        "Under the 5-pair floor. Pairs with profit factor under "
+                        f"{config.BACKTEST_FLOOR_MIN_PROFIT_FACTOR} were left off."
+                    )
                 if portfolio_wr is not None:
                     lines.append(f"Portfolio win rate: <b>{portfolio_wr}%</b>")
                 lines.append("<i>Watchlist refreshed for upcoming setups.</i>")

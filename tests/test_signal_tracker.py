@@ -192,6 +192,23 @@ class TestBuildEodSummary:
         assert row['wins'] == 1
         assert row['positive_day'] is True
 
+    def test_persist_logs_eod_totals(self, tmp_path, monkeypatch):
+        import utils.signalTracker as st
+
+        out = tmp_path / "daily_results.jsonl"
+        monkeypatch.setattr(st, "_DAILY_RESULTS_FILE", str(out))
+        logged = []
+        monkeypatch.setattr(st, "log_event", logged.append)
+        record_signal('BTC/USDT', 'long', 'trend', 100.0, 105.0, 95.0)
+        exchange = MagicMock()
+        exchange.fetch_ticker.return_value = {'last': 110.0}
+        build_eod_summary(exchange, persist=True)
+        totals = [line for line in logged if line.startswith("EOD totals ")]
+        assert len(totals) == 1
+        assert "wins=1" in totals[0]
+        assert "losses=0" in totals[0]
+        assert "sum_pnl_pct=" in totals[0]
+
     def test_daily_signals_survive_reload(self, tmp_path, monkeypatch):
         import utils.signalTracker as st
 

@@ -1,10 +1,20 @@
 import config
 import json
 import os
+import re
 import time
 import requests
 from datetime import datetime, timezone
 from typing import List
+
+_TELEGRAM_URL = re.compile(r"https?://api\.telegram\.org/\S+", re.I)
+_BOT_TOKEN = re.compile(r"\b\d{8,}:[A-Za-z0-9_-]{20,}\b")
+
+
+def redact_telegram_secrets(text) -> str:
+    """Strip bot tokens and Telegram request URLs before anything is logged."""
+    cleaned = _TELEGRAM_URL.sub("https://api.telegram.org/<redacted>", str(text or ""))
+    return _BOT_TOKEN.sub("<redacted-token>", cleaned)
 
 from utils.utils import log_event
 
@@ -49,10 +59,16 @@ def get_updates():
         return data.get("result", [])
 
     except requests.exceptions.RequestException as e:
-        log_event(f"❌ Requests exception: {e}")
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        # Do not log str(e): requests includes the full URL, and the URL embeds the bot token.
+        log_event(
+            "❌ Telegram getUpdates failed: "
+            + type(e).__name__
+            + (f" status={status}" if status else "")
+        )
         return []
     except ValueError as e:
-        log_event(f"❌ Failed to parse JSON response: {e}")
+        log_event(f"❌ Failed to parse JSON response: {type(e).__name__}")
         return []
 
 
@@ -110,7 +126,10 @@ def send_telegram(text, image_path=None, parse_mode=None, bypass_rate_limit: boo
                     return
     except Exception as e:
         # Never log the full URL — it embeds the bot token.
-        log_event(f"⚠️ Telegram error chat_id={target}: {type(e).__name__}: {e}")
+        log_event(
+            f"⚠️ Telegram error chat_id={target}: {type(e).__name__}: "
+            f"{redact_telegram_secrets(e)}"
+        )
 
 
 def send_telegram_admins(text, parse_mode=None, bypass_rate_limit: bool = True):
@@ -225,7 +244,10 @@ def poll_telegram():
                 else:
                     log_event(f"Telegram update had no text. Keys={list(update.keys())}")
             except Exception as e:
-                log_event(f"⚠️ Telegram poll loop error: {e}")
+                log_event(
+                    f"⚠️ Telegram poll loop error: {type(e).__name__}: "
+                    f"{redact_telegram_secrets(e)}"
+                )
 
             time.sleep(0.2)
 
@@ -580,7 +602,9 @@ def _cmd_pairs():
         wr = row.get("win_rate", "?")
         trades = row.get("total_trades", "?")
         pf = row.get("profit_factor", "?")
-        lines.append(f"  • {sym}: <b>{wr}%</b> win rate, PF {pf} ({trades} trades)")
+        role = (data.get("pair_roles") or {}).get(sym) if isinstance(data.get("pair_roles"), dict) else None
+        floor = " · floor" if role == "floor" else ""
+        lines.append(f"  • {sym}: <b>{wr}%</b> win rate, PF {pf} ({trades} trades){floor}")
     return "\n".join(lines)
 
 
@@ -591,9 +615,10 @@ def _cmd_backtest():
             "📭 No backtest results available.\n"
             "Run <code>python strategies/simulate_trades.py</code> to generate them."
         )
-    from utils.signalLogic import backtest_result_qualifies
+    from utils.signalLogic import backtest_result_qualifies, watchlist_fill_allowed
 
     results = data.get("results", {})
+    roles = data.get("pair_roles") if isinstance(data.get("pair_roles"), dict) else {}
 
     lines = ["<b>📊 Last Backtest</b>"]
     lines.extend(_backtest_confidence_lines(data))
@@ -602,6 +627,12 @@ def _cmd_backtest():
         f"≥ {config.BACKTEST_MIN_TRADES} trades, "
         f"PF ≥ {config.BACKTEST_MIN_PROFIT_FACTOR}"
     )
+    if any(role == "floor" for role in roles.values()):
+        lines.append(
+            "➕ kept so the watchlist stays at "
+            f"{config.BACKTEST_MIN_PAIRS} pairs "
+            f"(PF ≥ {config.BACKTEST_FLOOR_MIN_PROFIT_FACTOR}, still profitable)."
+        )
     lines.append("")
     lines.append("<b>Per-pair results</b>")
 
@@ -616,7 +647,12 @@ def _cmd_backtest():
         r = results.get(sym)
         if not isinstance(r, dict):
             continue
-        mark = "✅" if backtest_result_qualifies(r) else "❌"
+        if backtest_result_qualifies(r):
+            mark = "✅"
+        elif roles.get(sym) == "floor" and watchlist_fill_allowed(r):
+            mark = "➕"
+        else:
+            mark = "❌"
         lines.append(
             f"  {mark} {sym}: <b>{r.get('win_rate', '?')}%</b> "
             f"PF {r.get('profit_factor', '?')} "

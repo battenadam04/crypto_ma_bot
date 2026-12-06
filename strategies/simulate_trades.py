@@ -37,7 +37,7 @@ from utils.utils import (
     log_event,
 )
 from utils.signalLogic import (
-    backtest_result_qualifies,
+    select_published_watchlist,
     closed_bars_only,
     closed_htf_end_indices,
     evaluate_signal_at_bar,
@@ -535,8 +535,21 @@ def simulate_combined_strategy(pair, df_5m, df_1h):
     return result
 
 
+def _previous_watchlist_pairs() -> list:
+    path = os.path.abspath(BACKTEST_STATE_FILE)
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "r") as f:
+            data = json.load(f) or {}
+        raw = data.get("pairs") or []
+        return [p.strip() for p in raw if isinstance(p, str) and p.strip()]
+    except Exception:
+        return []
+
+
 def run_backtest(pairs_override=None):
-    """Run backtest on pairs. Keep pairs that clear win rate, sample size, and profit factor."""
+    """Run backtest on pairs. Publish strict qualifiers, filling to the minimum when needed."""
     prev_flag = config.IS_BACKTESTING
     config.IS_BACKTESTING = True
     try:
@@ -544,8 +557,8 @@ def run_backtest(pairs_override=None):
         win_rate_threshold = float(BACKTEST_WIN_RATE_THRESHOLD)
         enforce_rr = BACKTEST_ENFORCE_RR
         min_rr_ratio = float(BACKTEST_MIN_RR_RATIO) if enforce_rr else 0.0
-        good_pairs = []
         results_by_symbol = {}
+        previous_pairs = _previous_watchlist_pairs()
 
         _bt_log(f"Backtesting {len(pairs)} pairs...", verbose=False)
         for idx, pair in enumerate(pairs):
@@ -559,14 +572,21 @@ def run_backtest(pairs_override=None):
                     result_save = {k: v for k, v in result.items() if k != 'equity_curve'}
                     results_by_symbol[symbol] = result_save
                     _bt_log(f"Result: {result_save}", verbose=True)
-                    rr_ratio = float(result.get('rr_ratio', 0.0))
-                    if backtest_result_qualifies(result_save) and rr_ratio >= min_rr_ratio:
-                        good_pairs.append(symbol)
             except Exception as e:
                 _bt_log(f"❌ Error backtesting {symbol}: {e}", verbose=False)
 
+        published, roles = select_published_watchlist(
+            results_by_symbol,
+            previous_pairs=previous_pairs,
+        )
+        core = [sym for sym in published if roles.get(sym) == "core"]
+        floor = [sym for sym in published if roles.get(sym) == "floor"]
+        min_pairs = int(getattr(config, "BACKTEST_MIN_PAIRS", 5) or 5)
         state = {
-            "pairs": good_pairs,
+            "pairs": published,
+            "pair_roles": roles,
+            "watchlist_min_pairs": min_pairs,
+            "floor_missed": len(published) < min_pairs,
             "run_at": datetime.now(timezone.utc).isoformat(),
             "win_rate_threshold": win_rate_threshold,
             "signal_config": signal_config_snapshot(),
@@ -580,17 +600,28 @@ def run_backtest(pairs_override=None):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as f:
                 json.dump(state, f, indent=2)
-            _bt_log(
-                f"Backtest complete: {len(good_pairs)} good pairs "
-                f"(WR>={win_rate_threshold}%, min trades {config.BACKTEST_MIN_TRADES}, "
-                f"min PF {config.BACKTEST_MIN_PROFIT_FACTOR}, min RR {min_rr_ratio}).",
-                verbose=False,
+            floor_pf = float(getattr(config, "BACKTEST_FLOOR_MIN_PROFIT_FACTOR", 1.0) or 1.0)
+            summary = (
+                f"Backtest complete: {len(core)} strict, {len(floor)} floor-fill, "
+                f"{len(published)} published (minimum {min_pairs}). "
+                f"Strict gate: WR>={win_rate_threshold}%, "
+                f"min trades {config.BACKTEST_MIN_TRADES}, "
+                f"min PF {config.BACKTEST_MIN_PROFIT_FACTOR}, min RR {min_rr_ratio}. "
+                f"Floor fill: PF>={floor_pf}, same trade count and R:R."
             )
+            if floor:
+                summary += f" Floor pairs: {', '.join(floor)}."
+            if len(published) < min_pairs:
+                summary += (
+                    " Floor missed: not enough pairs on this screen clear "
+                    f"PF>={floor_pf}. Pairs below that were left off."
+                )
+            _bt_log(summary, verbose=False)
             _bt_log(f"Wrote backtest state to {path}", verbose=False)
         except Exception as e:
             _bt_log(f"Failed to write last_backtest.json: {e}", verbose=False)
 
-        return good_pairs
+        return published
     finally:
         config.IS_BACKTESTING = prev_flag
 

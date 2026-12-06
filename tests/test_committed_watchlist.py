@@ -14,6 +14,7 @@ from utils.signalLogic import (
     backtest_result_qualifies,
     signal_config_matches,
     symbols_from_backtest_state,
+    watchlist_fill_allowed,
 )
 
 _STATE = os.path.join(os.path.dirname(__file__), "..", "last_backtest.json")
@@ -40,11 +41,16 @@ def test_committed_pairs_clear_the_live_gate():
     data = _load()
     pairs = data.get("pairs") or []
     results = data.get("results") or {}
-    # Six pairs cleared the 2026-09-28 trend-only screen. Fewer than five means
-    # the book is too thin to ship; rerun the screen instead of padding symbols.
+    roles = data.get("pair_roles") if isinstance(data.get("pair_roles"), dict) else {}
+    # Floor names keep the book at five when they are still profitable.
+    # They do not have to clear the stricter profit-factor cushion.
     assert len(pairs) >= 5, pairs
     for sym in pairs:
-        assert backtest_result_qualifies(results.get(sym)), sym
+        result = results.get(sym)
+        if roles.get(sym) == "floor":
+            assert watchlist_fill_allowed(result), sym
+        else:
+            assert backtest_result_qualifies(result), sym
     assert symbols_from_backtest_state(data) == pairs
     assert data.get("portfolio_trades", 0) >= 30
     assert float(data.get("portfolio_profit_factor") or 0) >= 1.15

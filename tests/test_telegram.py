@@ -7,7 +7,26 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import config
-from utils.telegramUtils import handle_telegram_command, _rate_limited, _send_timestamps
+from utils.telegramUtils import (
+    handle_telegram_command,
+    redact_telegram_secrets,
+    _rate_limited,
+    _send_timestamps,
+)
+
+
+class TestTelegramLogRedaction:
+    def test_strips_bot_url_and_token(self):
+        leaked = (
+            "429 Client Error: Too Many Requests for url: "
+            "https://api.telegram.org/bot123456789:AAAAAAAAAAAAAAAAAAAAAAAA"
+            "/getUpdates?timeout=30&offset=1"
+        )
+        cleaned = redact_telegram_secrets(leaked)
+        assert "api.telegram.org/bot123" not in cleaned
+        assert "AAAAAAAAAAAAAAAAAAAAAAAA" not in cleaned
+        assert "getUpdates" not in cleaned
+        assert "<redacted>" in cleaned
 
 
 class TestHandleTelegramCommand:

@@ -36,6 +36,19 @@ def _persist_daily_results(record: dict) -> None:
     try:
         with open(_DAILY_RESULTS_FILE, "a") as f:
             f.write(json.dumps(record, default=str) + "\n")
+        log_event(
+            "EOD totals "
+            f"date={record.get('date')} "
+            f"signals={record.get('signals')} "
+            f"wins={record.get('wins')} "
+            f"losses={record.get('losses')} "
+            f"open={record.get('opens')} "
+            f"expired={record.get('expired')} "
+            f"unresolved={record.get('unresolved')} "
+            f"win_rate={record.get('win_rate')} "
+            f"sum_pnl_pct={record.get('sum_pnl_pct')} "
+            f"positive_day={record.get('positive_day')}"
+        )
     except Exception as e:
         log_event(f"Daily results persist failed: {e}")
 

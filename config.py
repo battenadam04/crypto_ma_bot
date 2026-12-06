@@ -257,6 +257,13 @@ BACKTEST_MIN_TRADES = 30
 # 1.05 let marginal books through. 1.15 keeps a cushion over fees and the
 # in-sample screen. Pairs under this stay off the live watchlist.
 BACKTEST_MIN_PROFIT_FACTOR = 1.15
+# Published watchlist size. Strict gates stay as they are. When fewer than this
+# many pairs clear them, the screen fills up to this count from the same run
+# with pairs that still make money (profit factor >= the floor below, enough
+# trades, and the R:R gate). Pairs under the floor stay off. Strategy knobs
+# are not loosened to manufacture names.
+BACKTEST_MIN_PAIRS = 5
+BACKTEST_FLOOR_MIN_PROFIT_FACTOR = 1.0
 BACKTEST_AUTO_TOP_PAIRS = True
 # After excluding mega-caps / non-crypto junk, screen a wide liquid universe by volume.
 # Liquidity is only the discovery floor — live pairs still require WR ≥ threshold.

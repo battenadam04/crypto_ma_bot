@@ -220,17 +220,135 @@ def backtest_result_qualifies(
     return trades >= n_min and wr >= wr_min and pf >= pf_min
 
 
+def _pair_metrics(result: Any) -> Optional[dict]:
+    if not isinstance(result, dict):
+        return None
+    try:
+        pf = float(result.get("profit_factor"))
+        wr = float(result.get("win_rate"))
+        trades = int(result.get("total_trades") or 0)
+        rr = float(result.get("rr_ratio") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if pf != pf or wr != wr or rr != rr:
+        return None
+    return {"trades": trades, "win_rate": wr, "profit_factor": pf, "rr": rr}
+
+
+def _rr_gate_ok(metrics: dict) -> bool:
+    if not bool(getattr(config, "BACKTEST_ENFORCE_RR", False)):
+        return True
+    min_rr = float(getattr(config, "BACKTEST_MIN_RR_RATIO", 0) or 0)
+    return metrics["rr"] >= min_rr
+
+
+def watchlist_fill_allowed(result: Any) -> bool:
+    """Profitable sample that can fill the watchlist up to BACKTEST_MIN_PAIRS.
+
+    Stricter than a coin-flip (profit factor at least the floor, full trade
+    count, R:R gate) and looser than the strict cushion in
+    BACKTEST_MIN_PROFIT_FACTOR. Losing screens stay off the list.
+    """
+    metrics = _pair_metrics(result)
+    if metrics is None:
+        return False
+    n_min = int(getattr(config, "BACKTEST_MIN_TRADES", 0) or 0)
+    floor_pf = float(getattr(config, "BACKTEST_FLOOR_MIN_PROFIT_FACTOR", 1.0) or 1.0)
+    return (
+        metrics["trades"] >= n_min
+        and metrics["profit_factor"] >= floor_pf
+        and _rr_gate_ok(metrics)
+    )
+
+
+def _strict_watchlist_pair(result: Any) -> bool:
+    metrics = _pair_metrics(result)
+    if metrics is None or not _rr_gate_ok(metrics):
+        return False
+    return backtest_result_qualifies(result)
+
+
+def _watchlist_rank(sym: str, result: Any) -> tuple:
+    metrics = _pair_metrics(result) or {"profit_factor": 0.0, "win_rate": 0.0}
+    return (-metrics["profit_factor"], -metrics["win_rate"], sym)
+
+
+def select_published_watchlist(
+    results_by_symbol: Optional[dict],
+    *,
+    previous_pairs: Optional[list] = None,
+    min_pairs: Optional[int] = None,
+) -> tuple:
+    """
+    Publish every strict qualifier. If that is shorter than min_pairs, fill
+    from this screen's profitable pairs, then from the previous watchlist
+    when those names still pass the fill bar on this screen.
+
+    Returns (pairs, roles). roles[symbol] is "core" or "floor".
+    """
+    results = results_by_symbol if isinstance(results_by_symbol, dict) else {}
+    minimum = int(config.BACKTEST_MIN_PAIRS if min_pairs is None else min_pairs)
+    minimum = max(1, minimum)
+
+    core = [
+        sym
+        for sym, result in results.items()
+        if isinstance(sym, str) and sym.strip() and _strict_watchlist_pair(result)
+    ]
+    core.sort(key=lambda sym: _watchlist_rank(sym, results.get(sym)))
+    roles = {sym: "core" for sym in core}
+    published = list(core)
+
+    def _add_fill(sym: str) -> None:
+        if sym in roles:
+            return
+        if watchlist_fill_allowed(results.get(sym)):
+            roles[sym] = "floor"
+            published.append(sym)
+
+    if len(published) < minimum:
+        candidates = [
+            sym
+            for sym in results
+            if isinstance(sym, str) and sym not in roles and watchlist_fill_allowed(results.get(sym))
+        ]
+        candidates.sort(key=lambda sym: _watchlist_rank(sym, results.get(sym)))
+        for sym in candidates:
+            if len(published) >= minimum:
+                break
+            _add_fill(sym)
+
+    if len(published) < minimum:
+        for raw in previous_pairs or []:
+            if len(published) >= minimum:
+                break
+            if isinstance(raw, str) and raw.strip():
+                _add_fill(raw.strip())
+
+    return published, roles
+
+
 def symbols_from_backtest_state(data: Optional[dict]) -> list:
-    """Pairs from last_backtest.json that still clear the live gate."""
+    """Pairs from last_backtest.json that still clear the live gate.
+
+    Floor fills (pair_roles == "floor") stay on the list when they still
+    clear the profitable-sample bar. Untagged names still need the strict gate.
+    """
     if not isinstance(data, dict):
         return []
     results = data.get("results") or {}
+    roles = data.get("pair_roles") if isinstance(data.get("pair_roles"), dict) else {}
     qualified = []
     for p in data.get("pairs") or []:
         if not isinstance(p, str) or not p.strip():
             continue
         sym = p.strip()
-        if backtest_result_qualifies(results.get(sym)):
+        result = results.get(sym)
+        if roles.get(sym) == "floor":
+            if watchlist_fill_allowed(result):
+                qualified.append(sym)
+            continue
+        if backtest_result_qualifies(result):
             qualified.append(sym)
     return qualified
 

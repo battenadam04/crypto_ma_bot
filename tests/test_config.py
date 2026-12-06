@@ -22,6 +22,8 @@ class TestConfigDefaults:
         assert config.CONTINUATION_PULLBACK_PCT >= 0.005
         assert config.BACKTEST_ENFORCE_RR is True
         assert config.BACKTEST_MIN_TRADES >= 10
+        assert config.BACKTEST_MIN_PAIRS >= 5
+        assert 1.0 <= config.BACKTEST_FLOOR_MIN_PROFIT_FACTOR < config.BACKTEST_MIN_PROFIT_FACTOR
         assert config.MAX_SIGNALS_PER_CYCLE <= 3
         assert config.MAX_SIGNALS_PER_DAY > 0
 
