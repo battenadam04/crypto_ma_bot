@@ -37,7 +37,10 @@ from utils.utils import (
     log_event,
 )
 from utils.signalLogic import (
+    append_jsonl,
+    config_sha256,
     select_published_watchlist,
+    split_selection_holdout,
     closed_bars_only,
     closed_htf_end_indices,
     evaluate_signal_at_bar,
@@ -53,6 +56,7 @@ from utils.signalLogic import (
 from utils.exchangeUtils import get_exchange, get_auto_backtest_pairs
 
 BACKTEST_STATE_FILE = os.path.join(os.path.dirname(__file__), '..', 'last_backtest.json')
+FORWARD_SCREEN_FILE = os.path.join(os.path.dirname(__file__), '..', 'forward_screen.jsonl')
 # LIM must match live: one flag only (ENABLE_LIMIT_IDEA_FALLBACK).
 _BACKTEST_PER_PAIR_LIMIT_FALLBACK = bool(ENABLE_LIMIT_IDEA_FALLBACK)
 
@@ -535,21 +539,24 @@ def simulate_combined_strategy(pair, df_5m, df_1h):
     return result
 
 
-def _previous_watchlist_pairs() -> list:
-    path = os.path.abspath(BACKTEST_STATE_FILE)
-    if not os.path.isfile(path):
-        return []
-    try:
-        with open(path, "r") as f:
-            data = json.load(f) or {}
-        raw = data.get("pairs") or []
-        return [p.strip() for p in raw if isinstance(p, str) and p.strip()]
-    except Exception:
-        return []
+def screen_holdout_start(now=None):
+    """UTC timestamp where the unseen window begins."""
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    days = int(getattr(config, "BACKTEST_HOLDOUT_DAYS", BACKTEST_DAYS) or BACKTEST_DAYS)
+    return moment - timedelta(days=max(1, days))
+
+
+def _window_result(pair, df, df_htf):
+    if df is None or df_htf is None or len(df) <= 300 or len(df_htf) <= 50:
+        return None
+    result = simulate_combined_strategy(pair, df, df_htf)
+    return {k: v for k, v in result.items() if k != "equity_curve"}
 
 
 def run_backtest(pairs_override=None):
-    """Run backtest on pairs. Publish strict qualifiers, filling to the minimum when needed."""
+    """Rank on the earlier window. Publish only pairs that still clear the holdout."""
     prev_flag = config.IS_BACKTESTING
     config.IS_BACKTESTING = True
     try:
@@ -557,69 +564,95 @@ def run_backtest(pairs_override=None):
         win_rate_threshold = float(BACKTEST_WIN_RATE_THRESHOLD)
         enforce_rr = BACKTEST_ENFORCE_RR
         min_rr_ratio = float(BACKTEST_MIN_RR_RATIO) if enforce_rr else 0.0
-        results_by_symbol = {}
-        previous_pairs = _previous_watchlist_pairs()
+        selection_by_symbol = {}
+        holdout_by_symbol = {}
+        holdout_start = screen_holdout_start()
+        fetch_days = int(BACKTEST_DAYS) + int(getattr(config, "BACKTEST_HOLDOUT_DAYS", BACKTEST_DAYS))
 
-        _bt_log(f"Backtesting {len(pairs)} pairs...", verbose=False)
+        _bt_log(
+            f"Backtesting {len(pairs)} pairs "
+            f"(selection {BACKTEST_DAYS}d, holdout {config.BACKTEST_HOLDOUT_DAYS}d)...",
+            verbose=False,
+        )
         for idx, pair in enumerate(pairs):
             symbol = pair[0] if isinstance(pair, (list, tuple)) else pair
             _bt_log(f"[{idx + 1}/{len(pairs)}] Backtesting {symbol}", verbose=False)
             try:
-                df = fetch_data(symbol, TIMEFRAME, days=BACKTEST_DAYS)
-                df_htf = fetch_higher_timeframe_data(symbol, HTF_TIMEFRAME, days=BACKTEST_DAYS)
-                if len(df) > 300:
-                    result = simulate_combined_strategy(pair, df, df_htf)
-                    result_save = {k: v for k, v in result.items() if k != 'equity_curve'}
-                    results_by_symbol[symbol] = result_save
-                    _bt_log(f"Result: {result_save}", verbose=True)
+                df = fetch_data(symbol, TIMEFRAME, days=fetch_days)
+                df_htf = fetch_higher_timeframe_data(symbol, HTF_TIMEFRAME, days=fetch_days)
+                sel_ltf, hol_ltf = split_selection_holdout(df, holdout_start)
+                sel_htf, hol_htf = split_selection_holdout(df_htf, holdout_start)
+                selection_save = _window_result(pair, sel_ltf, sel_htf)
+                holdout_save = _window_result(pair, hol_ltf, hol_htf)
+                if selection_save is not None:
+                    selection_by_symbol[symbol] = selection_save
+                if holdout_save is not None:
+                    holdout_by_symbol[symbol] = holdout_save
+                    _bt_log(f"Holdout: {holdout_save}", verbose=True)
             except Exception as e:
                 _bt_log(f"❌ Error backtesting {symbol}: {e}", verbose=False)
 
         published, roles = select_published_watchlist(
-            results_by_symbol,
-            previous_pairs=previous_pairs,
+            selection_by_symbol,
+            holdout_by_symbol,
         )
-        core = [sym for sym in published if roles.get(sym) == "core"]
-        floor = [sym for sym in published if roles.get(sym) == "floor"]
-        min_pairs = int(getattr(config, "BACKTEST_MIN_PAIRS", 5) or 5)
+        snap = signal_config_snapshot()
+        run_at = datetime.now(timezone.utc).isoformat()
         state = {
             "pairs": published,
             "pair_roles": roles,
-            "watchlist_min_pairs": min_pairs,
-            "floor_missed": len(published) < min_pairs,
-            "run_at": datetime.now(timezone.utc).isoformat(),
+            "run_at": run_at,
+            "holdout_start": holdout_start.isoformat(),
+            "selection_days": int(BACKTEST_DAYS),
+            "holdout_days": int(config.BACKTEST_HOLDOUT_DAYS),
             "win_rate_threshold": win_rate_threshold,
-            "signal_config": signal_config_snapshot(),
-            "levels_config": {"strategy_settings": signal_config_snapshot()["strategy_settings"]},
+            "signal_config": snap,
+            "levels_config": {"strategy_settings": snap["strategy_settings"]},
             "timeframe": TIMEFRAME,
             "htf_timeframe": HTF_TIMEFRAME,
-            "results": results_by_symbol,
+            "selection_results": selection_by_symbol,
+            "holdout_results": holdout_by_symbol,
+            # Readers that show "the result" get the unseen window, not the rank sample.
+            "results": holdout_by_symbol,
         }
         try:
             path = os.path.abspath(BACKTEST_STATE_FILE)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as f:
                 json.dump(state, f, indent=2)
-            floor_pf = float(getattr(config, "BACKTEST_FLOOR_MIN_PROFIT_FACTOR", 1.0) or 1.0)
             summary = (
-                f"Backtest complete: {len(core)} strict, {len(floor)} floor-fill, "
-                f"{len(published)} published (minimum {min_pairs}). "
-                f"Strict gate: WR>={win_rate_threshold}%, "
+                f"Backtest complete: {len(published)} published. "
+                f"Selection gate: WR>={win_rate_threshold}%, "
                 f"min trades {config.BACKTEST_MIN_TRADES}, "
                 f"min PF {config.BACKTEST_MIN_PROFIT_FACTOR}, min RR {min_rr_ratio}. "
-                f"Floor fill: PF>={floor_pf}, same trade count and R:R."
+                f"Holdout gate: min trades {config.BACKTEST_MIN_TRADES}, "
+                f"min PF {config.BACKTEST_MIN_PROFIT_FACTOR}, min RR {min_rr_ratio}."
             )
-            if floor:
-                summary += f" Floor pairs: {', '.join(floor)}."
-            if len(published) < min_pairs:
-                summary += (
-                    " Floor missed: not enough pairs on this screen clear "
-                    f"PF>={floor_pf}. Pairs below that were left off."
-                )
+            if not published:
+                summary += " No pair cleared the unseen window. Watchlist left empty."
             _bt_log(summary, verbose=False)
             _bt_log(f"Wrote backtest state to {path}", verbose=False)
         except Exception as e:
             _bt_log(f"Failed to write last_backtest.json: {e}", verbose=False)
+        try:
+            append_jsonl(
+                os.path.abspath(FORWARD_SCREEN_FILE),
+                {
+                    "kind": "screen",
+                    "run_at": run_at,
+                    "holdout_start": holdout_start.isoformat(),
+                    "selection_days": int(BACKTEST_DAYS),
+                    "holdout_days": int(config.BACKTEST_HOLDOUT_DAYS),
+                    "published": published,
+                    "config_sha256": config_sha256(snap),
+                    "holdout_profit_factor": {
+                        sym: holdout_by_symbol.get(sym, {}).get("profit_factor")
+                        for sym in published
+                    },
+                },
+            )
+        except Exception as e:
+            _bt_log(f"Failed to append forward_screen.jsonl: {e}", verbose=False)
 
         return published
     finally:
@@ -628,8 +661,9 @@ def run_backtest(pairs_override=None):
 
 def run_portfolio_backtest(pairs_override=None, max_trades_per_bar=None):
     """
-    Backtest the same way you trade live: at each bar, collect signals across all pairs,
-    rank like live (SIG>LIM, trend>breakout>range, then WR), cap at MAX_SIGNALS_PER_CYCLE.
+    Backtest the holdout window the way live trades: at each bar, collect signals
+    across the published pairs, rank SIG>LIM then strategy then holdout profit
+    factor, and cap at MAX_SIGNALS_PER_CYCLE.
     """
     if max_trades_per_bar is None:
         max_trades_per_bar = int(MAX_SIGNALS_PER_CYCLE) if int(MAX_SIGNALS_PER_CYCLE) > 0 else 5
@@ -638,19 +672,33 @@ def run_portfolio_backtest(pairs_override=None, max_trades_per_bar=None):
 
     state_path = os.path.abspath(BACKTEST_STATE_FILE)
     results_by_symbol = {}
+    stored_cut = None
     if os.path.isfile(state_path):
         try:
             with open(state_path, 'r') as f:
                 data = json.load(f)
-            results_by_symbol = data.get('results', {})
+            # Rank with the selection-window profit factor. The holdout profit factor
+            # is the pass/fail result of this replay, so it cannot also order the trades.
+            results_by_symbol = data.get('selection_results') or {}
+            stored_cut = data.get("holdout_start")
         except Exception:
+            stored_cut = None
+
+    holdout_start = screen_holdout_start()
+    if stored_cut:
+        try:
+            holdout_start = datetime.fromisoformat(stored_cut)
+        except ValueError:
             pass
+    fetch_days = int(BACKTEST_DAYS) + int(getattr(config, "BACKTEST_HOLDOUT_DAYS", BACKTEST_DAYS))
 
     data_by_symbol = {}
     for sym in symbols:
         try:
-            df_ltf = fetch_data(sym, TIMEFRAME, days=BACKTEST_DAYS)
-            df_htf = fetch_higher_timeframe_data(sym, HTF_TIMEFRAME, days=BACKTEST_DAYS)
+            full_ltf = fetch_data(sym, TIMEFRAME, days=fetch_days)
+            full_htf = fetch_higher_timeframe_data(sym, HTF_TIMEFRAME, days=fetch_days)
+            _sel_ltf, df_ltf = split_selection_holdout(full_ltf, holdout_start)
+            _sel_htf, df_htf = split_selection_holdout(full_htf, holdout_start)
             if len(df_ltf) > 300 and len(df_htf) > 50:
                 if 'ATR' not in df_ltf.columns:
                     df_ltf = add_atr_column(df_ltf, period=7)
@@ -704,12 +752,16 @@ def run_portfolio_backtest(pairs_override=None, max_trades_per_bar=None):
                 include_limit_idea_fallback=ENABLE_LIMIT_IDEA_FALLBACK,
             )
             if decision is not None:
-                win_rate = 0.0
-                if isinstance(results_by_symbol.get(symbol), dict):
-                    win_rate = float(results_by_symbol[symbol].get('win_rate', 0))
+                profit_factor = 0.0
+                row = results_by_symbol.get(symbol)
+                if isinstance(row, dict):
+                    try:
+                        profit_factor = float(row.get('profit_factor') or 0)
+                    except (TypeError, ValueError):
+                        profit_factor = 0.0
                 signals_at_bar.append(
-                    (symbol, i, decision, win_rate, rank_signal_key(
-                        decision.signal_source, decision.strategy_type, win_rate
+                    (symbol, i, decision, profit_factor, rank_signal_key(
+                        decision.signal_source, decision.strategy_type, profit_factor
                     ))
                 )
 

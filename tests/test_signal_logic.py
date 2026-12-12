@@ -149,16 +149,36 @@ class TestWatchlistGate:
             {"win_rate": 38.14, "total_trades": 97, "profit_factor": 1.06}
         ) is False
 
-    def test_symbols_from_state_drop_losers(self):
+    def test_symbols_from_state_require_both_windows(self):
+        good = {"win_rate": 50.0, "total_trades": 100, "profit_factor": 1.42, "rr_ratio": 1.8}
         data = {
             "pairs": ["DOGE/USDT:USDT", "AVAX/USDT:USDT", "TRX/USDT:USDT"],
-            "results": {
-                "DOGE/USDT:USDT": {"win_rate": 50.0, "total_trades": 100, "profit_factor": 1.42},
-                "AVAX/USDT:USDT": {"win_rate": 40.51, "total_trades": 79, "profit_factor": 0.86},
-                "TRX/USDT:USDT": {"win_rate": 50.0, "total_trades": 6, "profit_factor": 0.92},
+            "selection_results": {
+                "DOGE/USDT:USDT": good,
+                "AVAX/USDT:USDT": {**good, "profit_factor": 0.86},
+                "TRX/USDT:USDT": good,
+            },
+            "holdout_results": {
+                "DOGE/USDT:USDT": good,
+                "AVAX/USDT:USDT": good,
+                "TRX/USDT:USDT": {**good, "profit_factor": 0.92},
             },
         }
         assert symbols_from_backtest_state(data) == ["DOGE/USDT:USDT"]
+
+    def test_in_sample_file_publishes_nothing(self):
+        data = {
+            "pairs": ["DOGE/USDT:USDT"],
+            "results": {
+                "DOGE/USDT:USDT": {
+                    "win_rate": 50.0,
+                    "total_trades": 100,
+                    "profit_factor": 1.42,
+                    "rr_ratio": 1.8,
+                }
+            },
+        }
+        assert symbols_from_backtest_state(data) == []
 
 
 def _row(wr, trades, pf, rr=1.8):
@@ -170,77 +190,81 @@ def _row(wr, trades, pf, rr=1.8):
     }
 
 
-class TestWatchlistFloor:
-    def test_strict_list_is_kept_when_it_already_has_five(self):
-        from utils.signalLogic import select_published_watchlist
-
-        results = {
-            f"P{i}/USDT": _row(40 + i, 40, 1.2 + i / 10) for i in range(6)
-        }
-        pairs, roles = select_published_watchlist(results, min_pairs=5)
-        assert len(pairs) == 6
-        assert set(roles.values()) == {"core"}
-
-    def test_fills_to_five_from_profitable_pairs_only(self):
+class TestHoldoutWatchlist:
+    def test_publishes_only_pairs_that_clear_both_windows(self):
         from utils.signalLogic import select_published_watchlist, symbols_from_backtest_state
 
-        results = {
-            "CORE1/USDT": _row(42, 50, 1.4),
-            "CORE2/USDT": _row(40, 48, 1.3),
-            "CORE3/USDT": _row(38, 45, 1.2),
-            "FILL1/USDT": _row(36, 40, 1.08),
-            "FILL2/USDT": _row(34, 36, 1.02),
+        selection = {
+            "STRONG/USDT": _row(42, 50, 1.2),
+            "WEAK_SEL/USDT": _row(42, 50, 1.05),
             "LOSER/USDT": _row(45, 60, 0.9),
-            "THIN/USDT": _row(80, 4, 2.0),
         }
-        pairs, roles = select_published_watchlist(results, min_pairs=5)
-        assert pairs[:3] == ["CORE1/USDT", "CORE2/USDT", "CORE3/USDT"]
-        assert pairs[3:] == ["FILL1/USDT", "FILL2/USDT"]
-        assert "LOSER/USDT" not in pairs
-        assert "THIN/USDT" not in pairs
-        assert roles["FILL1/USDT"] == "floor"
-        state = {"pairs": pairs, "pair_roles": roles, "results": results}
+        holdout = {
+            "STRONG/USDT": _row(36, 40, 1.4),
+            "WEAK_SEL/USDT": _row(40, 48, 1.8),
+            "LOSER/USDT": _row(40, 40, 1.6),
+        }
+        pairs, roles = select_published_watchlist(selection, holdout)
+        assert pairs == ["STRONG/USDT"]
+        assert roles == {"STRONG/USDT": "core"}
+        state = {
+            "pairs": pairs,
+            "selection_results": selection,
+            "holdout_results": holdout,
+        }
         assert symbols_from_backtest_state(state) == pairs
 
-    def test_previous_profitable_name_can_fill_the_last_slot(self):
+    def test_ranks_by_holdout_profit_factor_not_win_rate(self):
         from utils.signalLogic import select_published_watchlist
 
-        results = {
-            "CORE/USDT": _row(42, 50, 1.4),
-            "OLD/USDT": _row(33, 40, 1.05),
-            "LOSER/USDT": _row(50, 40, 0.8),
+        selection = {
+            "A/USDT": _row(50, 40, 1.3),
+            "B/USDT": _row(36, 40, 1.3),
         }
-        pairs, roles = select_published_watchlist(
-            results,
-            previous_pairs=["OLD/USDT", "LOSER/USDT"],
-            min_pairs=2,
+        holdout = {
+            "A/USDT": _row(55, 40, 1.2),
+            "B/USDT": _row(31, 80, 1.9),
+        }
+        pairs, _roles = select_published_watchlist(selection, holdout)
+        assert pairs == ["B/USDT", "A/USDT"]
+
+    def test_missing_holdout_publishes_nothing(self):
+        from utils.signalLogic import select_published_watchlist
+
+        selection = {"CORE/USDT": _row(42, 50, 1.4)}
+        assert select_published_watchlist(selection, None) == ([], {})
+
+    def test_holdout_loss_stays_off_even_after_a_strong_selection(self):
+        from utils.signalLogic import select_published_watchlist
+
+        selection = {"CORE/USDT": _row(42, 50, 2.0)}
+        holdout = {"CORE/USDT": _row(60, 40, 0.8)}
+        pairs, _roles = select_published_watchlist(selection, holdout)
+        assert pairs == []
+
+    def test_low_rr_holdout_stays_off(self):
+        from utils.signalLogic import select_published_watchlist
+
+        selection = {"CORE/USDT": _row(42, 50, 1.4, rr=1.8)}
+        holdout = {"CORE/USDT": _row(40, 40, 1.4, rr=1.1)}
+        pairs, _roles = select_published_watchlist(selection, holdout)
+        assert pairs == []
+
+    def test_split_is_exclusive(self):
+        from utils.signalLogic import split_selection_holdout
+
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.to_datetime(
+                    ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"], utc=True
+                ),
+                "close": [1, 2, 3, 4],
+            }
         )
-        assert pairs == ["CORE/USDT", "OLD/USDT"]
-        assert roles["OLD/USDT"] == "floor"
-
-    def test_does_not_invent_a_fifth_loser(self):
-        from utils.signalLogic import select_published_watchlist
-
-        results = {
-            "CORE/USDT": _row(42, 50, 1.4),
-            "LOSER/USDT": _row(50, 80, 0.7),
-        }
-        pairs, _roles = select_published_watchlist(
-            results,
-            previous_pairs=["LOSER/USDT"],
-            min_pairs=5,
-        )
-        assert pairs == ["CORE/USDT"]
-
-    def test_low_rr_cannot_fill(self):
-        from utils.signalLogic import select_published_watchlist
-
-        results = {
-            "CORE/USDT": _row(42, 50, 1.4, rr=1.8),
-            "FLAT/USDT": _row(40, 40, 1.1, rr=1.1),
-        }
-        pairs, _roles = select_published_watchlist(results, min_pairs=2)
-        assert pairs == ["CORE/USDT"]
+        selection, holdout = split_selection_holdout(df, "2026-01-03T00:00:00Z")
+        assert list(selection["close"]) == [1, 2]
+        assert list(holdout["close"]) == [3, 4]
+        assert len(selection) + len(holdout) == len(df)
 
 
 class TestAdapterParity:
@@ -327,8 +351,9 @@ class TestLevelsParity:
         assert signal_cooldown_bars("15m") == max(
             1, int(math.ceil(config.SIGNAL_COOLDOWN_SEC / (15 * 60)))
         )
-        assert rank_signal_key("SIG", "trend", 40) > rank_signal_key("LIM", "trend", 99)
-        assert rank_signal_key("SIG", "trend", 40) > rank_signal_key("SIG", "range", 99)
+        assert rank_signal_key("SIG", "trend", 1.1) > rank_signal_key("LIM", "trend", 9.9)
+        assert rank_signal_key("SIG", "trend", 1.1) > rank_signal_key("SIG", "range", 9.9)
+        assert rank_signal_key("SIG", "trend", 1.8) > rank_signal_key("SIG", "trend", 1.2)
 
         snap = signal_config_snapshot()
         assert signal_config_matches(snap)

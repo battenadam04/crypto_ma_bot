@@ -9,7 +9,13 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import config
-from utils.signalLogic import first_touch_walk, timeframe_to_seconds
+from utils.signalLogic import (
+    append_jsonl,
+    config_sha256,
+    first_touch_walk,
+    signal_config_snapshot,
+    timeframe_to_seconds,
+)
 from utils.utils import log_event
 
 _daily_signals: list[dict] = []
@@ -19,6 +25,7 @@ _daily_lock = threading.Lock()
 _OPEN_SIGNALS_FILE = os.path.join(os.path.dirname(__file__), "..", "open_signals.json")
 _DAILY_SIGNALS_FILE = os.path.join(os.path.dirname(__file__), "..", "daily_signals.json")
 _DAILY_RESULTS_FILE = os.path.join(os.path.dirname(__file__), "..", "daily_results.jsonl")
+_ALERT_LEDGER_FILE = os.path.join(os.path.dirname(__file__), "..", "alert_ledger.jsonl")
 _open_loaded = False
 _daily_loaded = False
 
@@ -88,6 +95,14 @@ def _persist_daily_signals() -> None:
         log_event(f"Daily signals save failed: {e}")
 
 
+def _append_alert_ledger(record: dict) -> None:
+    """Append one alert or outcome. Earlier lines stay as they were written."""
+    try:
+        append_jsonl(os.path.abspath(_ALERT_LEDGER_FILE), record)
+    except Exception as e:
+        log_event(f"Alert ledger append failed: {e}")
+
+
 def record_signal(
     symbol,
     direction,
@@ -119,6 +134,24 @@ def record_signal(
     with _daily_lock:
         _daily_signals.append(sig)
         _persist_daily_signals()
+    fingerprint = None
+    try:
+        fingerprint = config_sha256(signal_config_snapshot())
+    except Exception as e:
+        log_event(f"Config fingerprint failed: {e}")
+    _append_alert_ledger(
+        {
+            "kind": "alert",
+            "id": sig["id"],
+            "symbol": symbol,
+            "side": direction,
+            "price": entry_price,
+            "stop": sl_price,
+            "target": tp_price,
+            "timestamp": sig["timestamp"],
+            "config_sha256": fingerprint,
+        }
+    )
     log_event(f"Signal recorded: {direction} {symbol} @ {entry_price}")
     try:
         from utils.channelHeartbeat import note_signal_sent
@@ -528,6 +561,16 @@ def monitor_signal_outcomes(exchange=None, send_fn=None) -> list[dict]:
             continue
 
         if result in ("win", "loss", "expired"):
+            _append_alert_ledger(
+                {
+                    "kind": "outcome",
+                    "id": sig.get("id"),
+                    "symbol": sig.get("symbol"),
+                    "result": result,
+                    "pnl_pct": pnl,
+                    "resolved_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
             if format_and_maybe_send_outcome(sig, result, pnl, send_fn):
                 log_event(
                     f"Signal outcome posted: {result} {sig.get('symbol')} ({pnl:+.2f}%)"

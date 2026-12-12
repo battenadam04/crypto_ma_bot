@@ -581,16 +581,15 @@ def _cmd_pairs():
     from utils.signalLogic import symbols_from_backtest_state
 
     pairs = symbols_from_backtest_state(data)
-    results = data.get("results", {})
+    results = data.get("holdout_results") or data.get("results", {})
     if not pairs:
         return (
-            "📭 No pairs clear the live gate "
-            f"(WR ≥ {config.BACKTEST_WIN_RATE_THRESHOLD}%, "
-            f"≥ {config.BACKTEST_MIN_TRADES} trades, "
-            f"profit factor ≥ {config.BACKTEST_MIN_PROFIT_FACTOR})."
+            "📭 No pairs cleared both the selection window and the unseen holdout "
+            f"(PF ≥ {config.BACKTEST_MIN_PROFIT_FACTOR}, "
+            f"≥ {config.BACKTEST_MIN_TRADES} trades)."
         )
     lines = [
-        "<b>📋 Active Pairs</b> (win rate, sample size, and profit factor)",
+        "<b>📋 Active Pairs</b> (holdout profit factor)",
         f"Last run: <code>{_fmt_backtest_run_at(data.get('run_at'))}</code>",
     ]
     portfolio_wr = data.get("portfolio_win_rate")
@@ -602,9 +601,7 @@ def _cmd_pairs():
         wr = row.get("win_rate", "?")
         trades = row.get("total_trades", "?")
         pf = row.get("profit_factor", "?")
-        role = (data.get("pair_roles") or {}).get(sym) if isinstance(data.get("pair_roles"), dict) else None
-        floor = " · floor" if role == "floor" else ""
-        lines.append(f"  • {sym}: <b>{wr}%</b> win rate, PF {pf} ({trades} trades){floor}")
+        lines.append(f"  • {sym}: holdout PF <b>{pf}</b>, {wr}% win rate ({trades} trades)")
     return "\n".join(lines)
 
 
@@ -615,42 +612,34 @@ def _cmd_backtest():
             "📭 No backtest results available.\n"
             "Run <code>python strategies/simulate_trades.py</code> to generate them."
         )
-    from utils.signalLogic import backtest_result_qualifies, watchlist_fill_allowed
+    from utils.signalLogic import holdout_result_qualifies
 
-    results = data.get("results", {})
-    roles = data.get("pair_roles") if isinstance(data.get("pair_roles"), dict) else {}
+    results = data.get("holdout_results") or data.get("results", {})
+    published = set(data.get("pairs") or [])
 
     lines = ["<b>📊 Last Backtest</b>"]
     lines.extend(_backtest_confidence_lines(data))
     lines.append(
-        f"Qualify: WR ≥ {config.BACKTEST_WIN_RATE_THRESHOLD}%, "
-        f"≥ {config.BACKTEST_MIN_TRADES} trades, "
-        f"PF ≥ {config.BACKTEST_MIN_PROFIT_FACTOR}"
+        f"Holdout gate: PF ≥ {config.BACKTEST_MIN_PROFIT_FACTOR}, "
+        f"≥ {config.BACKTEST_MIN_TRADES} trades. "
+        "Selection used the earlier window."
     )
-    if any(role == "floor" for role in roles.values()):
-        lines.append(
-            "➕ kept so the watchlist stays at "
-            f"{config.BACKTEST_MIN_PAIRS} pairs "
-            f"(PF ≥ {config.BACKTEST_FLOOR_MIN_PROFIT_FACTOR}, still profitable)."
-        )
     lines.append("")
-    lines.append("<b>Per-pair results</b>")
+    lines.append("<b>Per-pair holdout</b>")
 
-    def _wr(sym):
+    def _pf(sym):
         r = results.get(sym) or {}
         try:
-            return float(r.get("win_rate") or 0)
+            return float(r.get("profit_factor") or 0)
         except (TypeError, ValueError):
             return 0.0
 
-    for sym in sorted(results.keys(), key=_wr, reverse=True):
+    for sym in sorted(results.keys(), key=_pf, reverse=True):
         r = results.get(sym)
         if not isinstance(r, dict):
             continue
-        if backtest_result_qualifies(r):
+        if sym in published and holdout_result_qualifies(r):
             mark = "✅"
-        elif roles.get(sym) == "floor" and watchlist_fill_allowed(r):
-            mark = "➕"
         else:
             mark = "❌"
         lines.append(
