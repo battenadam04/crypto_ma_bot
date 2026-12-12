@@ -677,7 +677,9 @@ def run_portfolio_backtest(pairs_override=None, max_trades_per_bar=None):
         try:
             with open(state_path, 'r') as f:
                 data = json.load(f)
-            results_by_symbol = data.get('holdout_results') or data.get('results', {})
+            # Rank with the selection-window profit factor. The holdout profit factor
+            # is the pass/fail result of this replay, so it cannot also order the trades.
+            results_by_symbol = data.get('selection_results') or {}
             stored_cut = data.get("holdout_start")
         except Exception:
             stored_cut = None
