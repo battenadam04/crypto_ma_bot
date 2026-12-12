@@ -6,7 +6,11 @@ TP/SL policy cannot drift.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
+import threading
 from dataclasses import dataclass
 from typing import Any, Iterable, Literal, Optional, Tuple
 
@@ -242,23 +246,14 @@ def _rr_gate_ok(metrics: dict) -> bool:
     return metrics["rr"] >= min_rr
 
 
-def watchlist_fill_allowed(result: Any) -> bool:
-    """Profitable sample that can fill the watchlist up to BACKTEST_MIN_PAIRS.
-
-    Stricter than a coin-flip (profit factor at least the floor, full trade
-    count, R:R gate) and looser than the strict cushion in
-    BACKTEST_MIN_PROFIT_FACTOR. Losing screens stay off the list.
-    """
+def holdout_result_qualifies(result: Any) -> bool:
+    """Unseen-window gate: profit factor, trade count, and R:R. Win rate is not a gate."""
     metrics = _pair_metrics(result)
-    if metrics is None:
+    if metrics is None or not _rr_gate_ok(metrics):
         return False
     n_min = int(getattr(config, "BACKTEST_MIN_TRADES", 0) or 0)
-    floor_pf = float(getattr(config, "BACKTEST_FLOOR_MIN_PROFIT_FACTOR", 1.0) or 1.0)
-    return (
-        metrics["trades"] >= n_min
-        and metrics["profit_factor"] >= floor_pf
-        and _rr_gate_ok(metrics)
-    )
+    pf_min = float(getattr(config, "BACKTEST_MIN_PROFIT_FACTOR", 1.0) or 1.0)
+    return metrics["trades"] >= n_min and metrics["profit_factor"] >= pf_min
 
 
 def _strict_watchlist_pair(result: Any) -> bool:
@@ -268,89 +263,81 @@ def _strict_watchlist_pair(result: Any) -> bool:
     return backtest_result_qualifies(result)
 
 
-def _watchlist_rank(sym: str, result: Any) -> tuple:
-    metrics = _pair_metrics(result) or {"profit_factor": 0.0, "win_rate": 0.0}
-    return (-metrics["profit_factor"], -metrics["win_rate"], sym)
+def _holdout_rank(sym: str, result: Any) -> tuple:
+    metrics = _pair_metrics(result) or {"profit_factor": 0.0, "trades": 0}
+    return (-float(metrics["profit_factor"]), -int(metrics["trades"]), sym)
 
 
 def select_published_watchlist(
-    results_by_symbol: Optional[dict],
-    *,
-    previous_pairs: Optional[list] = None,
-    min_pairs: Optional[int] = None,
+    selection_results: Optional[dict],
+    holdout_results: Optional[dict] = None,
 ) -> tuple:
+    """Publish pairs that pass the strict gate on the earlier window and the
+    profit-factor gate on the later window. A short list is a result. There
+    is no fill from weaker pairs and no carry-forward of last week's names.
+
+    Returns (pairs, roles). Every published role is "core".
     """
-    Publish every strict qualifier. If that is shorter than min_pairs, fill
-    from this screen's profitable pairs, then from the previous watchlist
-    when those names still pass the fill bar on this screen.
-
-    Returns (pairs, roles). roles[symbol] is "core" or "floor".
-    """
-    results = results_by_symbol if isinstance(results_by_symbol, dict) else {}
-    minimum = int(config.BACKTEST_MIN_PAIRS if min_pairs is None else min_pairs)
-    minimum = max(1, minimum)
-
-    core = [
-        sym
-        for sym, result in results.items()
-        if isinstance(sym, str) and sym.strip() and _strict_watchlist_pair(result)
-    ]
-    core.sort(key=lambda sym: _watchlist_rank(sym, results.get(sym)))
-    roles = {sym: "core" for sym in core}
-    published = list(core)
-
-    def _add_fill(sym: str) -> None:
-        if sym in roles:
-            return
-        if watchlist_fill_allowed(results.get(sym)):
-            roles[sym] = "floor"
-            published.append(sym)
-
-    if len(published) < minimum:
-        candidates = [
-            sym
-            for sym in results
-            if isinstance(sym, str) and sym not in roles and watchlist_fill_allowed(results.get(sym))
-        ]
-        candidates.sort(key=lambda sym: _watchlist_rank(sym, results.get(sym)))
-        for sym in candidates:
-            if len(published) >= minimum:
-                break
-            _add_fill(sym)
-
-    if len(published) < minimum:
-        for raw in previous_pairs or []:
-            if len(published) >= minimum:
-                break
-            if isinstance(raw, str) and raw.strip():
-                _add_fill(raw.strip())
-
+    selection = selection_results if isinstance(selection_results, dict) else {}
+    holdout = holdout_results if isinstance(holdout_results, dict) else {}
+    published = []
+    for sym, result in selection.items():
+        if not isinstance(sym, str) or not sym.strip():
+            continue
+        if not _strict_watchlist_pair(result):
+            continue
+        if not holdout_result_qualifies(holdout.get(sym)):
+            continue
+        published.append(sym.strip())
+    published.sort(key=lambda sym: _holdout_rank(sym, holdout.get(sym)))
+    roles = {sym: "core" for sym in published}
     return published, roles
 
 
 def symbols_from_backtest_state(data: Optional[dict]) -> list:
-    """Pairs from last_backtest.json that still clear the live gate.
+    """Pairs whose selection window and unseen holdout both still clear.
 
-    Floor fills (pair_roles == "floor") stay on the list when they still
-    clear the profitable-sample bar. Untagged names still need the strict gate.
+    A screen file with no holdout block publishes nothing. In-sample results
+    alone are not a watchlist.
     """
     if not isinstance(data, dict):
         return []
-    results = data.get("results") or {}
-    roles = data.get("pair_roles") if isinstance(data.get("pair_roles"), dict) else {}
+    selection = data.get("selection_results")
+    if not isinstance(selection, dict):
+        selection = {}
+    holdout = data.get("holdout_results")
+    if not isinstance(holdout, dict) or not holdout:
+        return []
     qualified = []
     for p in data.get("pairs") or []:
         if not isinstance(p, str) or not p.strip():
             continue
         sym = p.strip()
-        result = results.get(sym)
-        if roles.get(sym) == "floor":
-            if watchlist_fill_allowed(result):
-                qualified.append(sym)
+        if not _strict_watchlist_pair(selection.get(sym)):
             continue
-        if backtest_result_qualifies(result):
-            qualified.append(sym)
+        if not holdout_result_qualifies(holdout.get(sym)):
+            continue
+        qualified.append(sym)
     return qualified
+
+
+def split_selection_holdout(df: pd.DataFrame, holdout_start) -> tuple:
+    """Split a causal indicator frame into earlier selection rows and a later
+    holdout. The cut is exclusive: a bar is in one side only. Indicators are
+    left as already computed so the holdout keeps warmed-up values.
+    """
+    if df is None or len(df) == 0 or "timestamp" not in getattr(df, "columns", []):
+        empty = df.iloc[0:0].copy() if df is not None else pd.DataFrame()
+        return empty, empty
+    ts = pd.to_datetime(df["timestamp"], utc=True)
+    cut = pd.Timestamp(holdout_start)
+    if cut.tzinfo is None:
+        cut = cut.tz_localize("UTC")
+    else:
+        cut = cut.tz_convert("UTC")
+    selection = df.loc[ts < cut].reset_index(drop=True)
+    holdout = df.loc[ts >= cut].reset_index(drop=True)
+    return selection, holdout
 
 
 def signal_cooldown_bars(timeframe: Optional[str] = None) -> int:
@@ -364,9 +351,9 @@ def signal_cooldown_bars(timeframe: Optional[str] = None) -> int:
 def rank_signal_key(
     signal_source: str,
     strategy_type: str,
-    win_rate: float = 0.0,
+    profit_factor: float = 0.0,
 ) -> Tuple[int, int, float]:
-    """Same ranking live uses: SIG>LIM, trend>breakout>scalp>range, then backtest WR."""
+    """Live rank: SIG>LIM, trend>breakout>scalp>range, then holdout profit factor."""
     source_rank = 1 if signal_source == "SIG" else 0
     st = strategy_type or ""
     if st == "trend":
@@ -377,7 +364,13 @@ def rank_signal_key(
         strategy_rank = 1
     else:
         strategy_rank = 0
-    return (source_rank, strategy_rank, float(win_rate or 0.0))
+    try:
+        pf = float(profit_factor or 0.0)
+    except (TypeError, ValueError):
+        pf = 0.0
+    if pf != pf:
+        pf = 0.0
+    return (source_rank, strategy_rank, pf)
 
 
 def signal_config_snapshot() -> dict:
@@ -423,6 +416,27 @@ def signal_config_snapshot() -> dict:
             getattr(config, "BACKTEST_MIN_PROFIT_FACTOR", 0) or 0
         ),
     }
+
+
+def config_sha256(snapshot: Optional[dict]) -> str:
+    raw = json.dumps(snapshot or {}, sort_keys=True, default=str).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+_jsonl_lock = threading.Lock()
+
+
+def append_jsonl(path: str, record: dict) -> None:
+    """Append one JSON line. Never rewrites earlier lines."""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    line = json.dumps(record, default=str, separators=(",", ":")) + "\n"
+    with _jsonl_lock:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
 
 
 def signal_config_matches(snapshot: Optional[dict]) -> bool:

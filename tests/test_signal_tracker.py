@@ -31,6 +31,37 @@ class TestRecordSignal:
         reset_daily_signals()
         assert len(get_daily_signals()) == 0
 
+    def test_alert_ledger_appends_and_does_not_rewrite(self, tmp_path, monkeypatch):
+        import json
+        from utils import signalTracker as st
+
+        ledger = tmp_path / "alert_ledger.jsonl"
+        monkeypatch.setattr(st, "_ALERT_LEDGER_FILE", str(ledger))
+        record_signal('BTC/USDT', 'long', 'trend', 100.0, 105.0, 95.0)
+        first_line = ledger.read_text().splitlines()[0]
+        st._append_alert_ledger(
+            {
+                "kind": "outcome",
+                "id": "later",
+                "symbol": "BTC/USDT",
+                "result": "loss",
+                "pnl_pct": -1.0,
+                "resolved_at": "2026-12-12T00:00:00+00:00",
+            }
+        )
+        lines = ledger.read_text().splitlines()
+        assert len(lines) == 2
+        first = json.loads(lines[0])
+        second = json.loads(lines[1])
+        assert first["kind"] == "alert"
+        assert first["side"] == "long"
+        assert first["price"] == 100.0
+        assert first["stop"] == 95.0
+        assert first["target"] == 105.0
+        assert first["config_sha256"]
+        assert second["kind"] == "outcome"
+        assert lines[0] == first_line
+
 
 class TestResolveSignal:
     def test_long_win(self):

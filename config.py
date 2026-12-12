@@ -253,20 +253,19 @@ MIN_SETUP_RR = 1.3
 BACKTEST_ENFORCE_RR = True
 BACKTEST_APPLY_FEES = True
 # 3 trades let a 50% coin-flip (e.g. 3/6) onto the live list. Require a real sample.
+# The same count applies to the unseen holdout window.
 BACKTEST_MIN_TRADES = 30
-# 1.05 let marginal books through. 1.15 keeps a cushion over fees and the
-# in-sample screen. Pairs under this stay off the live watchlist.
+# 1.05 let marginal books through. 1.15 keeps a cushion over fees.
+# Selection and the later holdout both use this floor.
 BACKTEST_MIN_PROFIT_FACTOR = 1.15
-# Published watchlist size. Strict gates stay as they are. When fewer than this
-# many pairs clear them, the screen fills up to this count from the same run
-# with pairs that still make money (profit factor >= the floor below, enough
-# trades, and the R:R gate). Pairs under the floor stay off. Strategy knobs
-# are not loosened to manufacture names.
-BACKTEST_MIN_PAIRS = 5
-BACKTEST_FLOOR_MIN_PROFIT_FACTOR = 1.0
+# Days after the selection window. A pair is published only when this later
+# block, which the ranker does not see, still clears the profit-factor gate.
+# A screen that publishes zero pairs is a finished result. Do not retune
+# strategy knobs to refill the list.
+BACKTEST_HOLDOUT_DAYS = 42
 BACKTEST_AUTO_TOP_PAIRS = True
 # After excluding mega-caps / non-crypto junk, screen a wide liquid universe by volume.
-# Liquidity is only the discovery floor — live pairs still require WR ≥ threshold.
+# Liquidity is only the discovery set. Live pairs still need the selection gate and the holdout profit factor.
 BACKTEST_TOP_N = 80
 # Mega-caps chop too hard for this MA pullback edge — skip them in auto discovery.
 # Also skip Phemex equity/commodity/stock-token perps that pollute volume rankings.

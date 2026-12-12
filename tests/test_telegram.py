@@ -209,11 +209,17 @@ class TestPairsCommand:
 
     def test_with_backtest_file(self, tmp_path, monkeypatch):
         state_file = tmp_path / 'last_backtest.json'
+        row = {
+            'win_rate': 65.0,
+            'total_trades': 42,
+            'profit_factor': 1.4,
+            'rr_ratio': 1.8,
+        }
         state_file.write_text(json.dumps({
             'pairs': ['BTC/USDT'],
-            'results': {
-                'BTC/USDT': {'win_rate': 65.0, 'total_trades': 42, 'profit_factor': 1.4},
-            }
+            'selection_results': {'BTC/USDT': row},
+            'holdout_results': {'BTC/USDT': row},
+            'results': {'BTC/USDT': row},
         }))
         monkeypatch.setattr(
             'utils.telegramUtils.BACKTEST_STATE_FILE',

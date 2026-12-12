@@ -119,24 +119,21 @@ def _run_auto_backtest():
         if good:
             portfolio_wr = run_portfolio_backtest(pairs_override=good, max_trades_per_bar=3)
 
-        min_pairs = int(getattr(config, "BACKTEST_MIN_PAIRS", 5) or 5)
         published_n = len(good or [])
         log_event(
-            f"✅ Scheduled backtest done: {published_n} published pair(s) "
-            f"(minimum {min_pairs})"
+            f"✅ Scheduled backtest done: {published_n} published pair(s)"
             + (f", portfolio WR={portfolio_wr}%" if portfolio_wr is not None else "")
         )
         if config.AUTO_BACKTEST_NOTIFY:
             try:
                 lines = [
                     "✅ <b>Weekly backtest complete</b>",
-                    f"Published pairs: <b>{published_n}</b> (minimum {min_pairs})",
+                    f"Published pairs: <b>{published_n}</b>",
                     f"Watchlist: <code>{_fmt_symbols_short(good)}</code>",
                 ]
-                if published_n < min_pairs:
+                if published_n == 0:
                     lines.append(
-                        "Under the 5-pair floor. Pairs with profit factor under "
-                        f"{config.BACKTEST_FLOOR_MIN_PROFIT_FACTOR} were left off."
+                        "No pair cleared the unseen holdout. Nothing was added to fill the list."
                     )
                 if portfolio_wr is not None:
                     lines.append(f"Portfolio win rate: <b>{portfolio_wr}%</b>")
@@ -489,25 +486,33 @@ def process_pair(symbol):
     }
 
 
-def get_backtest_win_rates():
-    """Load per-pair win rates from last backtest for ranking."""
+def get_backtest_profit_factors():
+    """Holdout profit factor per pair. In-sample win rate is not a rank key."""
     state_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), BACKTEST_STATE_FILE)
     if not os.path.isfile(state_path):
         return {}
     try:
         with open(state_path, 'r') as f:
             data = json.load(f)
-        results = data.get('results', {})
-        return {sym: float(r.get('win_rate', 0)) for sym, r in results.items() if isinstance(r, dict)}
+        results = data.get('holdout_results') or {}
+        scores = {}
+        for sym, row in results.items():
+            if not isinstance(row, dict):
+                continue
+            try:
+                scores[sym] = float(row.get('profit_factor') or 0)
+            except (TypeError, ValueError):
+                continue
+        return scores
     except Exception:
         return {}
 
 
 def get_trading_pairs():
     """
-    Scan universe: last_backtest.json pairs that clear WR, sample size, and profit factor.
-    Defaults are only used when there is no backtest file — a file full of losers must
-    not fall through to the unfiltered built-in list.
+    Scan universe: last_backtest.json pairs that cleared the selection window and the
+    unseen holdout. Defaults are only used when there is no backtest file. A file
+    with no holdout block must not fall through to the unfiltered built-in list.
     """
     global _logged_watchlist_drop, _logged_config_mismatch
     state_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), BACKTEST_STATE_FILE)
@@ -540,8 +545,9 @@ def get_trading_pairs():
                 )
             if not qualified:
                 log_event(
-                    "⚠️ No pairs clear win rate, sample size, and profit factor. "
-                    "Not scanning the default watchlist."
+                    "⚠️ No pairs have both a passing selection window and an unseen holdout. "
+                    "Not scanning the default watchlist. Re-run "
+                    "`python strategies/simulate_trades.py`."
                 )
             return qualified
     except Exception:
@@ -553,12 +559,12 @@ def get_trading_pairs():
     return DEFAULT_PAIRS.copy()
 
 
-def _rank_key(sig, win_rates):
-    """Prefer confirmed SIG over LIM, trend/breakout over range, then backtest win rate."""
+def _rank_key(sig, profit_factors):
+    """Prefer confirmed SIG over LIM, trend/breakout over range, then holdout profit factor."""
     return rank_signal_key(
         sig.get('signal_source', 'SIG'),
         sig.get('strategy_type', ''),
-        win_rates.get(sig['symbol'], 0.0),
+        profit_factors.get(sig['symbol'], 0.0),
     )
 
 
@@ -606,7 +612,7 @@ def main():
                     signals.append(sig)
             config.TIMEFRAME = old_tf
 
-    win_rates = get_backtest_win_rates()
+    profit_factors = get_backtest_profit_factors()
 
     # Drop repeats still within per-symbol cooldown
     before_cd = len(signals)
@@ -621,7 +627,7 @@ def main():
             signals = [s for s in signals if s['symbol'] not in still_open]
             log_event(f"🔒 Skipped {len(still_open)} signal(s) with a trade still open: {still_open}")
 
-    signals.sort(key=lambda s: _rank_key(s, win_rates), reverse=True)
+    signals.sort(key=lambda s: _rank_key(s, profit_factors), reverse=True)
 
     if MAX_SIGNALS_PER_CYCLE > 0 and len(signals) > MAX_SIGNALS_PER_CYCLE:
         dropped = signals[MAX_SIGNALS_PER_CYCLE:]
